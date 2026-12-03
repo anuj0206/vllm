@@ -20,8 +20,8 @@ use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestM
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
-    StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
+    StreamOptions, StreamResponseEnvelope, StringOrArray, ThinkingBudgetMode, Tool, ToolCall,
+    ToolCallDelta, ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -182,6 +182,7 @@ pub struct ChatCompletionRequest {
     /// `-1` for unlimited (mirroring the Python frontend, which normalizes `-1`
     /// to "no budget").
     pub thinking_token_budget: Option<i64>,
+    pub thinking_budget_mode: Option<ThinkingBudgetMode>,
 
     /// Whether to include reasoning content in the response
     #[serde(default = "default_true")]
@@ -307,6 +308,7 @@ impl Default for ChatCompletionRequest {
             tool_choice: None,
             reasoning_effort: None,
             thinking_token_budget: None,
+            thinking_budget_mode: None,
             include_reasoning: true,
             parallel_tool_calls: None,
             user: None,

@@ -268,7 +268,7 @@ response = client.chat.completions.create(
 
 Some models, such as [Qwen3](https://qwen.readthedocs.io/en/latest/getting_started/quickstart.html#thinking-budget), [DeepSeek](https://www.alibabacloud.com/help/en/model-studio/deep-thinking), and [Nemotron3](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16), support a thinking budget that limits the maximum number of tokens used for reasoning.
 
-Token counting starts from `reasoning_start_str`. Once the reasoning token count reaches the configured `thinking_token_budget`, vLLM forces the model to produce `reasoning_end_str`, effectively terminating the reasoning block.
+By default, the budget applies to each reasoning block. Token counting starts from `reasoning_start_str`. Once the reasoning token count reaches the configured `thinking_token_budget`, vLLM forces the model to produce `reasoning_end_str`, effectively terminating the reasoning block.
 
 To use this feature:
 
@@ -277,6 +277,12 @@ To use this feature:
 - `thinking_token_budget` (a sampling parameter) sets the per-request reasoning token limit.
 
 If `thinking_token_budget` is not specified, no explicit reasoning limit is applied beyond normal generation constraints such as `max_tokens`.
+
+On CUDA with `--reasoning-parser inkling` and its default reasoning markers, the Python OpenAI-compatible APIs and `SamplingParams` accept `thinking_budget_mode="total"` alongside a non-negative `thinking_token_budget`. This shares the allowance across all reasoning blocks in each generated choice. With a budget of 16, a block that closes after 10 reasoning tokens leaves six for any later blocks. Prompt tokens, block markers, and tool arguments are outside this allowance.
+
+At exhaustion, vLLM closes a reasoning block when the closing token is allowed. Between blocks, it suppresses the reasoning opener when another token is allowed. Structured output and other token constraints can take precedence. Rejected speculative tokens do not spend the allowance. Total mode requires standard generation or speculative decoding with target-based verification. Beam search, synthetic speculative acceptance, and Responses requests with server-executed tools are unsupported.
+
+The Rust frontend returns HTTP 400 for `thinking_budget_mode="total"`.
 
 `--reasoning-config` accepts a JSON object corresponding to  
 [ReasoningConfig][vllm.config.ReasoningConfig] with the following fields:

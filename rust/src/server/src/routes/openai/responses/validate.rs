@@ -42,6 +42,15 @@ pub(super) fn validate_request(request: &ResponsesRequest) -> Result<(), ApiErro
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError> {
+    use crate::routes::openai::utils::types::ThinkingBudgetMode;
+
+    if request.thinking_budget_mode == Some(ThinkingBudgetMode::Total) {
+        bail_invalid_request!(
+            param = "thinking_budget_mode",
+            "thinking_budget_mode='total' is not supported by the Rust frontend."
+        );
+    }
+
     if request.background.unwrap_or(false) {
         bail_invalid_request!(
             param = "background",
@@ -122,6 +131,22 @@ mod tests {
             "input": "hello",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn rejects_total_thinking_budget() {
+        let request = serde_json::from_value(json!({
+            "input": "hello",
+            "thinking_budget_mode": "total",
+        }))
+        .unwrap();
+        assert!(matches!(
+            validate_request(&request).unwrap_err(),
+            ApiError::InvalidRequest {
+                param: Some("thinking_budget_mode"),
+                ..
+            }
+        ));
     }
 
     #[test]

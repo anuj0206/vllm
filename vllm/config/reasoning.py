@@ -2,11 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import field
+from typing import NamedTuple
 
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
+
+
+class InklingThinkingBudgetTokens(NamedTuple):
+    start: int
+    end: int
+    end_sampling: int
+    tool_start: int
 
 
 @config
@@ -40,6 +48,11 @@ class ReasoningConfig:
     )
     """Token IDs that naturally terminate reasoning, as defined by the parser."""
 
+    _inkling_thinking_budget_tokens: InklingThinkingBudgetTokens | None = field(
+        default=None, init=False, repr=False
+    )
+    """Single-token boundaries for cumulative Inkling thinking budgets."""
+
     _enabled: bool = field(default=False, init=False, repr=False)
     """Private field indicating whether reasoning token IDs have been initialized.
     Set to True by `initialize_token_ids` once token IDs are initialized."""
@@ -65,6 +78,10 @@ class ReasoningConfig:
     def natural_reasoning_end_token_ids(self) -> list[int] | None:
         """Token IDs that indicate the model naturally ended reasoning."""
         return self._natural_reasoning_end_token_ids
+
+    @property
+    def inkling_thinking_budget_tokens(self) -> InklingThinkingBudgetTokens | None:
+        return self._inkling_thinking_budget_tokens
 
     def initialize_token_ids(self, model_config: ModelConfig) -> None:
         """Initialize reasoning token IDs from strings using the tokenizer."""
@@ -122,4 +139,29 @@ class ReasoningConfig:
                 f"reasoning_end_str='{self.reasoning_end_str}'. "
                 "Ensure the strings are valid tokens in the model's vocabulary."
             )
+        if self.reasoning_parser == "inkling":
+            from vllm.renderers.inkling_encoding import (
+                CONTENT_INVOKE_TOOL_JSON,
+                CONTENT_MODEL_END_SAMPLING,
+                CONTENT_THINKING,
+                END_MESSAGE,
+            )
+
+            vocab = tokenizer.get_vocab()
+            markers = (
+                CONTENT_THINKING,
+                END_MESSAGE,
+                CONTENT_MODEL_END_SAMPLING,
+                CONTENT_INVOKE_TOOL_JSON,
+            )
+            if all(marker in vocab for marker in markers):
+                tokens = InklingThinkingBudgetTokens(*(vocab[m] for m in markers))
+                if (
+                    all(0 <= token < model_config.get_vocab_size() for token in tokens)
+                    and self._reasoning_start_token_ids == [tokens.start]
+                    and self._reasoning_end_token_ids
+                    == self._natural_reasoning_end_token_ids
+                    == [tokens.end]
+                ):
+                    self._inkling_thinking_budget_tokens = tokens
         self._enabled = True

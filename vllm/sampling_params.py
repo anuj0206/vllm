@@ -8,7 +8,7 @@ import math
 from dataclasses import field
 from enum import Enum, IntEnum
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import msgspec
 import numpy as np
@@ -89,6 +89,7 @@ ThinkingTokenBudget = Annotated[
     int | None,
     BeforeValidator(validate_thinking_token_budget),
 ]
+ThinkingBudgetMode = Literal["per_block", "total"]
 
 
 class SamplingType(IntEnum):
@@ -456,6 +457,9 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
+    thinking_budget_mode: ThinkingBudgetMode = "per_block"
+    """Whether the thinking budget applies to each block or the whole choice."""
+
     @staticmethod
     def from_optional(
         n: int | None = 1,
@@ -495,6 +499,7 @@ class SamplingParams(
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
+        thinking_budget_mode: ThinkingBudgetMode = "per_block",
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -540,6 +545,7 @@ class SamplingParams(
             stop_token_ids=stop_token_ids,
             bad_words=bad_words,
             thinking_token_budget=thinking_token_budget,
+            thinking_budget_mode=thinking_budget_mode,
             include_stop_str_in_output=include_stop_str_in_output,
             ignore_eos=ignore_eos,
             max_tokens=max_tokens,
@@ -581,6 +587,16 @@ class SamplingParams(
         self.thinking_token_budget = validate_thinking_token_budget(
             self.thinking_token_budget
         )
+        if self.thinking_budget_mode not in ("per_block", "total"):
+            raise VLLMValidationError(
+                "thinking_budget_mode must be 'per_block' or 'total'.",
+                parameter="thinking_budget_mode",
+            )
+        if self.thinking_budget_mode == "total" and self.thinking_token_budget is None:
+            raise VLLMValidationError(
+                "thinking_budget_mode='total' requires a finite thinking_token_budget.",
+                parameter="thinking_budget_mode",
+            )
 
         if self.stop is None:
             self.stop = []
@@ -1458,6 +1474,7 @@ class SamplingParams(
             f"stop_token_ids={self.stop_token_ids}, "
             f"bad_words={self.bad_words}, "
             f"thinking_token_budget={self.thinking_token_budget}, "
+            f"thinking_budget_mode={self.thinking_budget_mode!r}, "
             f"include_stop_str_in_output={self.include_stop_str_in_output}, "
             f"ignore_eos={self.ignore_eos}, "
             f"max_tokens={self.max_tokens}, "

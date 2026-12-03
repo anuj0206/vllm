@@ -48,6 +48,15 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), Ap
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &ChatCompletionRequest) -> Result<(), ApiError> {
+    use crate::routes::openai::utils::types::ThinkingBudgetMode;
+
+    if request.thinking_budget_mode == Some(ThinkingBudgetMode::Total) {
+        bail_invalid_request!(
+            param = "thinking_budget_mode",
+            "thinking_budget_mode='total' is not supported by the Rust frontend."
+        );
+    }
+
     if request.use_beam_search {
         bail_invalid_request!(
             param = "use_beam_search",
@@ -109,6 +118,23 @@ mod tests {
             stream: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn rejects_total_thinking_budget() {
+        use crate::routes::openai::utils::types::ThinkingBudgetMode;
+
+        let request = ChatCompletionRequest {
+            thinking_budget_mode: Some(ThinkingBudgetMode::Total),
+            ..base_request()
+        };
+        assert!(matches!(
+            validate_request(&request).unwrap_err(),
+            crate::error::ApiError::InvalidRequest {
+                param: Some("thinking_budget_mode"),
+                ..
+            }
+        ));
     }
 
     #[test]

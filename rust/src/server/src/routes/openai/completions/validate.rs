@@ -59,6 +59,15 @@ pub(super) fn validate_request(request: &CompletionRequest) -> Result<(), ApiErr
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &CompletionRequest) -> Result<(), ApiError> {
+    use crate::routes::openai::utils::types::ThinkingBudgetMode;
+
+    if request.thinking_budget_mode == Some(ThinkingBudgetMode::Total) {
+        bail_invalid_request!(
+            param = "thinking_budget_mode",
+            "thinking_budget_mode='total' is not supported by the Rust frontend."
+        );
+    }
+
     // Python's prompt-presence validator treats an empty `prompt_embeds` list
     // like an absent one; lowering ignores it.
     if (request.prompt_embeds.as_ref())
@@ -129,6 +138,23 @@ mod tests {
             "stream_options": stream_options,
         }))
         .expect("parse request")
+    }
+
+    #[test]
+    fn rejects_total_thinking_budget() {
+        use crate::routes::openai::utils::types::ThinkingBudgetMode;
+
+        let request = CompletionRequest {
+            thinking_budget_mode: Some(ThinkingBudgetMode::Total),
+            ..base_request()
+        };
+        assert!(matches!(
+            validate_request(&request).unwrap_err(),
+            crate::error::ApiError::InvalidRequest {
+                param: Some("thinking_budget_mode"),
+                ..
+            }
+        ));
     }
 
     #[test]

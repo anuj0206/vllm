@@ -413,6 +413,12 @@ class OpenAIServingResponses(GenerateBaseServing):
         else:
             assert len(builtin_tool_list) == 0
             available_tools = []
+        if available_tools and request.thinking_budget_mode == "total":
+            return self.create_error_response(
+                "thinking_budget_mode='total' is incompatible with server-executed "
+                "tools that can start a new generation.",
+                param="thinking_budget_mode",
+            )
         tokenizer = self.renderer.get_tokenizer()
 
         for engine_input in engine_inputs:

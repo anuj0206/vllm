@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 
 _INT32_MAX = np.iinfo(np.int32).max
 _COLD_SCAN_BLOCK = 1024
+_VOCAB_BLOCK = 1024
+_OUTSIDE: tl.constexpr = tl.constexpr(0)
+_REASONING: tl.constexpr = tl.constexpr(1)
+_TOOL_ARGS: tl.constexpr = tl.constexpr(2)
 
 
 class ThinkingBudgetState:
@@ -50,12 +54,25 @@ class ThinkingBudgetState:
         if not self.enabled:
             return
 
+        assert reasoning_config is not None
         self.thinking_token_budget = UvaBackedTensor(
             self.max_num_reqs, dtype=torch.int32
         )
         self.thinking_token_budget.np.fill(-1)
         self.thinking_token_budget.copy_to_uva()
-        self.use_thinking_budget = np.zeros(self.max_num_reqs, dtype=bool)
+        self.inkling_tokens = reasoning_config.inkling_thinking_budget_tokens
+        self.total_thinking_token_budget: UvaBackedTensor | None = None
+        if self.inkling_tokens is not None:
+            self.total_thinking_token_budget = UvaBackedTensor(
+                self.max_num_reqs, dtype=torch.int32
+            )
+            self.total_thinking_token_budget.np.fill(-1)
+            self.total_thinking_token_budget.copy_to_uva()
+            self.total_scan_pos = torch.full(
+                (self.max_num_reqs,), -1, dtype=torch.int32, device=self.device
+            )
+            self.total_count = torch.empty_like(self.total_scan_pos)
+            self.total_block_state = torch.empty_like(self.total_scan_pos)
 
         self.cached_last_start = torch.full(
             (self.max_num_reqs,), -1, dtype=torch.int32, device=self.device
@@ -84,12 +101,19 @@ class ThinkingBudgetState:
             return False
         budget = sampling_params.thinking_token_budget
         use_thinking_budget = budget is not None
-        self.use_thinking_budget[req_idx] = use_thinking_budget
         if budget is None:
             budget = -1
         else:
             budget = min(budget, _INT32_MAX)
             self._reset_reqs.append(req_idx)
+        if self.total_thinking_token_budget is not None:
+            total_budget = -1
+            if sampling_params.thinking_budget_mode == "total":
+                total_budget = budget
+                budget = -1
+            if self.total_thinking_token_budget.np[req_idx] != total_budget:
+                self.total_thinking_token_budget.np[req_idx] = total_budget
+                self._budget_dirty = True
         if self.thinking_token_budget.np[req_idx] != budget:
             self.thinking_token_budget.np[req_idx] = budget
             self._budget_dirty = True
@@ -105,16 +129,28 @@ class ThinkingBudgetState:
             self.cached_last_start.index_fill_(0, idx, -1)
             self.cached_last_end.index_fill_(0, idx, -1)
             self.cached_scan_pos.index_fill_(0, idx, 0)
+            if self.total_thinking_token_budget is not None:
+                self.total_scan_pos.index_fill_(0, idx, -1)
             self._reset_reqs.clear()
         if self._budget_dirty:
             self.thinking_token_budget.copy_to_uva()
+            if self.total_thinking_token_budget is not None:
+                self.total_thinking_token_budget.copy_to_uva()
             self._budget_dirty = False
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
-        idx_mapping_np = ctx.idx_mapping_np
-        if not self.enabled or not np.any(self.use_thinking_budget[idx_mapping_np]):
+        if not self.enabled:
             return
+        idx_mapping_np = ctx.idx_mapping_np
+        if np.any(self.thinking_token_budget.np[idx_mapping_np] >= 0):
+            self._apply_per_block_budget(logits, ctx)
 
+        if self.total_thinking_token_budget is not None and np.any(
+            self.total_thinking_token_budget.np[idx_mapping_np] >= 0
+        ):
+            self._apply_total_budget(logits, ctx)
+
+    def _apply_per_block_budget(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
         apply_thinking_budget(
             logits,
             ctx.idx_mapping,
@@ -130,6 +166,41 @@ class ThinkingBudgetState:
             self.reasoning_start_token_ids,
             self.natural_reasoning_end_token_ids,
             self.reasoning_end_token_ids,
+        )
+
+    def _apply_total_budget(self, logits: torch.Tensor, ctx: LogitsContext) -> None:
+        tokens = self.inkling_tokens
+        budgets = self.total_thinking_token_budget
+        assert tokens is not None and budgets is not None
+        all_token_ids = self.req_states.all_token_ids.gpu
+        _update_total_budget_kernel[(ctx.idx_mapping.shape[0],)](
+            ctx.idx_mapping,
+            budgets.gpu,
+            all_token_ids,
+            all_token_ids.stride(0),
+            self.req_states.prompt_len.gpu,
+            self.req_states.total_len.gpu,
+            self.total_scan_pos,
+            self.total_count,
+            self.total_block_state,
+            *tokens,
+            _COLD_SCAN_BLOCK,
+        )
+        _apply_total_budget_kernel[(logits.shape[0],)](
+            logits,
+            logits.stride(0),
+            ctx.expanded_idx_mapping,
+            ctx.input_ids,
+            ctx.expanded_local_pos,
+            budgets.gpu,
+            all_token_ids,
+            all_token_ids.stride(0),
+            self.req_states.total_len.gpu,
+            self.total_count,
+            self.total_block_state,
+            *tokens,
+            logits.shape[1],
+            _VOCAB_BLOCK,
         )
 
 
@@ -150,6 +221,155 @@ def _load_effective_token(
     # local position 1.
     input_pos = cur_req_first_pos + pos - total_len + 1
     return tl.load(input_ids_ptr + input_pos)
+
+
+@triton.jit
+def _inkling_closes_block(token, END: tl.constexpr, END_SAMPLING: tl.constexpr):
+    return (token == END) | (token == END_SAMPLING)
+
+
+@triton.jit
+def _advance_total_budget(
+    token,
+    state,
+    START: tl.constexpr,
+    END: tl.constexpr,
+    END_SAMPLING: tl.constexpr,
+    TOOL_START: tl.constexpr,
+):
+    opens = (token == START) & (state != _TOOL_ARGS)
+    opens_tool = token == TOOL_START
+    closes = _inkling_closes_block(token, END, END_SAMPLING)
+    reasoning_token = (state == _REASONING) & ~opens & ~opens_tool & ~closes
+    state = tl.where(opens, _REASONING, state)
+    state = tl.where(opens_tool, _TOOL_ARGS, state)
+    return tl.where(closes, _OUTSIDE, state), reasoning_token
+
+
+@triton.jit
+def _update_total_budget_kernel(
+    req_ids_ptr,
+    budgets_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    prompt_len_ptr,
+    total_len_ptr,
+    scan_pos_ptr,
+    count_ptr,
+    block_state_ptr,
+    START: tl.constexpr,
+    END: tl.constexpr,
+    END_SAMPLING: tl.constexpr,
+    TOOL_START: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req_idx = tl.load(req_ids_ptr + tl.program_id(0)).to(tl.int64)
+    if tl.load(budgets_ptr + req_idx) < 0:
+        return
+
+    row_ptr = all_token_ids_ptr + req_idx * all_token_ids_stride
+    total_len = tl.load(total_len_ptr + req_idx)
+    scan_pos = tl.load(scan_pos_ptr + req_idx)
+    prompt_len = tl.load(prompt_len_ptr + req_idx)
+    if scan_pos < 0 or scan_pos > total_len:
+        count = 0
+        state = _OUTSIDE
+        # Seed the block state from the prompt's unfinished suffix.
+        hi = prompt_len
+        marker_pos = -1
+        while hi > 0 and marker_pos < 0:
+            lo = tl.maximum(hi - BLOCK, 0)
+            pos = lo + tl.arange(0, BLOCK)
+            tokens = tl.load(row_ptr + pos, pos < hi, other=-1)
+            boundary = _inkling_closes_block(tokens, END, END_SAMPLING)
+            marker_pos = tl.max(tl.where(boundary, pos, -1), axis=0)
+            hi = lo
+        scan_pos = marker_pos + 1
+    else:
+        count = tl.load(count_ptr + req_idx)
+        state = tl.load(block_state_ptr + req_idx)
+
+    for pos in tl.range(scan_pos, total_len):
+        token = tl.load(row_ptr + pos)
+        state, reasoning_token = _advance_total_budget(
+            token, state, START, END, END_SAMPLING, TOOL_START
+        )
+        count += (reasoning_token & (pos >= prompt_len)).to(tl.int32)
+
+    tl.store(scan_pos_ptr + req_idx, total_len)
+    tl.store(count_ptr + req_idx, count)
+    tl.store(block_state_ptr + req_idx, state)
+
+
+@triton.jit
+def _apply_total_budget_kernel(
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    input_ids_ptr,
+    expanded_local_pos_ptr,
+    budgets_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    total_len_ptr,
+    count_ptr,
+    block_state_ptr,
+    START: tl.constexpr,
+    END: tl.constexpr,
+    END_SAMPLING: tl.constexpr,
+    TOOL_START: tl.constexpr,
+    VOCAB_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
+    budget = tl.load(budgets_ptr + req_idx)
+    if budget < 0:
+        return
+
+    local_pos = tl.load(expanded_local_pos_ptr + row)
+    total_len = tl.load(total_len_ptr + req_idx)
+    count = tl.load(count_ptr + req_idx)
+    state = tl.load(block_state_ptr + req_idx)
+    # Verification rows share committed state and replay only their own prefix.
+    for offset in tl.range(local_pos):
+        token = _load_effective_token(
+            all_token_ids_ptr,
+            all_token_ids_stride,
+            input_ids_ptr,
+            row - local_pos,
+            req_idx,
+            total_len,
+            total_len + offset,
+        )
+        state, reasoning_token = _advance_total_budget(
+            token, state, START, END, END_SAMPLING, TOOL_START
+        )
+        count += reasoning_token.to(tl.int32)
+    if count < budget:
+        return
+
+    row_ptr = logits_ptr + row * logits_stride
+    offsets = tl.arange(0, BLOCK)
+    if state == _REASONING:
+        if tl.load(row_ptr + END) > -float("inf"):
+            for block in tl.range(tl.cdiv(VOCAB_SIZE, BLOCK)):
+                ids = block * BLOCK + offsets
+                tl.store(
+                    row_ptr + ids, -float("inf"), (ids < VOCAB_SIZE) & (ids != END)
+                )
+    elif state == _OUTSIDE and tl.load(row_ptr + START) > -float("inf"):
+        block = 0
+        has_alternative = False
+        while block * BLOCK < VOCAB_SIZE and not has_alternative:
+            ids = block * BLOCK + offsets
+            scores = tl.load(
+                row_ptr + ids, (ids < VOCAB_SIZE) & (ids != START), other=-float("inf")
+            )
+            has_alternative = tl.max(scores, axis=0) > -float("inf")
+            block += 1
+        if has_alternative:
+            tl.store(row_ptr + START, -float("inf"))
 
 
 @triton.jit

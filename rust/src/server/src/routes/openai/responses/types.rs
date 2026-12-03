@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    ThinkingBudgetMode, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -363,6 +363,7 @@ pub struct ResponsesRequest {
     /// `-1` for unlimited, as on chat completions.
     #[serde(default)]
     pub thinking_token_budget: Option<i64>,
+    pub thinking_budget_mode: Option<ThinkingBudgetMode>,
 
     // Extra request parameters shared with the other vLLM endpoints.
     /// Caller-supplied request ID used to derive the response and engine IDs.

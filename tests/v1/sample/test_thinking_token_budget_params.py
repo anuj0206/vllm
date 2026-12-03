@@ -35,3 +35,9 @@ def test_validate_thinking_token_budget_rejects_invalid(invalid_budget):
 def test_thinking_budget_invalid_budget_rejected(invalid_budget):
     with pytest.raises(VLLMValidationError, match="thinking_token_budget"):
         SamplingParams(thinking_token_budget=invalid_budget)
+
+
+@pytest.mark.parametrize("budget", [None, -1])
+def test_total_thinking_budget_requires_a_finite_budget(budget):
+    with pytest.raises(VLLMValidationError, match="requires a finite"):
+        SamplingParams(thinking_token_budget=budget, thinking_budget_mode="total")

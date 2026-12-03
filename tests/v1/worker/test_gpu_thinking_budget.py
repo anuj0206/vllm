@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import LlamaConfig, LlamaForCausalLM, TokenizersBackend
 
 from vllm.platforms import current_platform
 
@@ -16,10 +19,19 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
         allow_module_level=True,
     )
 
+from vllm.config import ModelConfig
+from vllm.config.reasoning import ReasoningConfig
+from vllm.renderers.inkling_encoding import (
+    CONTENT_INVOKE_TOOL_JSON,
+    CONTENT_MODEL_END_SAMPLING,
+    CONTENT_THINKING,
+    END_MESSAGE,
+)
 from vllm.sampling_params import SamplingParams
-from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
 from vllm.v1.worker.gpu.states import RequestState
 
 DEVICE = torch.device(current_platform.device_type)
@@ -27,6 +39,8 @@ START = 90
 END = 91
 END_A = 92
 END_B = 93
+END_SAMPLING = 94
+TOOL_START = 95
 VOCAB_SIZE = 128
 
 
@@ -34,16 +48,15 @@ class MockReasoningConfig:
     reasoning_start_token_ids = [START]
     reasoning_end_token_ids = [END]
     natural_reasoning_end_token_ids = [END]
+    inkling_thinking_budget_tokens = None
 
 
-class MockMultiTokenEndReasoningConfig:
-    reasoning_start_token_ids = [START]
+class MockMultiTokenEndReasoningConfig(MockReasoningConfig):
     reasoning_end_token_ids = [END_A, END_B]
     natural_reasoning_end_token_ids = [END_A, END_B]
 
 
-class MockDistinctEndReasoningConfig:
-    reasoning_start_token_ids = [START]
+class MockDistinctEndReasoningConfig(MockReasoningConfig):
     reasoning_end_token_ids = [END_A, END_B]
     natural_reasoning_end_token_ids = [END]
 
@@ -311,3 +324,181 @@ def test_v2_thinking_budget_continues_end_prefix_from_prompt():
 
     assert out[0, END_B] == pytest.approx(1.0e9)
     assert out[0, END_A] == 0
+
+
+@pytest.fixture(scope="module")
+def inkling_budget_model(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("inkling-budget")
+    markers = {
+        CONTENT_THINKING: START,
+        END_MESSAGE: END,
+        CONTENT_MODEL_END_SAMPLING: END_SAMPLING,
+        CONTENT_INVOKE_TOOL_JSON: TOOL_START,
+    }
+    marker_ids = set(markers.values())
+    vocab = {f"t{i}": i for i in range(VOCAB_SIZE) if i not in marker_ids}
+    tokenizer = Tokenizer(WordLevel(vocab | markers, unk_token="t0"))
+    tokenizer.add_special_tokens(list(markers))
+    TokenizersBackend(tokenizer_object=tokenizer).save_pretrained(tmp_path)
+    hf_config = LlamaConfig(
+        vocab_size=VOCAB_SIZE,
+        architectures=["LlamaForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    hf_config.save_pretrained(tmp_path)
+    return tmp_path
+
+
+@pytest.fixture(scope="module")
+def inkling_reasoning_config(inkling_budget_model):
+    config = ReasoningConfig(reasoning_parser="inkling")
+    config.initialize_token_ids(ModelConfig(model=str(inkling_budget_model)))
+    return config
+
+
+@pytest.mark.parametrize("mode", ["per_block", "total"])
+def test_v2_thinking_budget_after_natural_close(inkling_reasoning_config, mode):
+    prompt = [START, *([10] * 20), END]
+    generated = [START, *([10] * 10), END, TOOL_START, START, *([12] * 10), END, START]
+    tokens = prompt + generated + [11] * 5
+    req_states = _make_req_states(tokens, prompt_len=len(prompt))
+    state = ThinkingBudgetState(req_states, inkling_reasoning_config)
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=16, thinking_budget_mode=mode)
+    )
+    state.apply_staged_writes()
+
+    logits = torch.zeros((1, VOCAB_SIZE), device=DEVICE)
+    assert torch.all(_apply(state, logits, [11], [0]) == 0)
+
+    req_states.all_token_ids.stage_write(3, len(tokens), [11])
+    req_states.total_len.stage_write_elem(3, len(tokens) + 1)
+    req_states.apply_staged_writes()
+
+    out = _apply(state, logits, [11], [0])
+    if mode == "total":
+        assert out[0, END] == 0
+        assert torch.isneginf(out[0]).sum().item() == VOCAB_SIZE - 1
+    else:
+        assert torch.all(out == 0)
+
+
+def test_v2_total_thinking_budget_does_not_charge_drafts(inkling_reasoning_config):
+    tokens = [1, START, *([10] * 10), END, START]
+    req_states = _make_req_states(tokens)
+    state = ThinkingBudgetState(req_states, inkling_reasoning_config)
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=16, thinking_budget_mode="total")
+    )
+    state.apply_staged_writes()
+
+    draft = [START, *([11] * 6)]
+    positions = list(range(7))
+    logits = torch.zeros((7, VOCAB_SIZE), device=DEVICE)
+    logits[:, 11] = 1
+    logits[0, 12] = 2
+    out = _apply(state, logits, draft, positions)
+    assert out[6, END] == 0
+    assert torch.isneginf(out[6]).sum().item() == VOCAB_SIZE - 1
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=logits,
+        draft_logits_cache=None,
+        draft_sampled=torch.tensor(draft, device=DEVICE),
+        cu_num_logits=torch.tensor([0, 7], dtype=torch.int32, device=DEVICE),
+        pos=torch.arange(len(tokens) - 1, len(tokens) + 6, device=DEVICE),
+        idx_mapping=torch.tensor([3], dtype=torch.int32, device=DEVICE),
+        expanded_idx_mapping=torch.full((7,), 3, dtype=torch.int32, device=DEVICE),
+        expanded_local_pos=torch.arange(7, dtype=torch.int32, device=DEVICE),
+        temperature=torch.zeros(4, device=DEVICE),
+        seed=torch.zeros(4, dtype=torch.int64, device=DEVICE),
+        num_speculative_steps=6,
+    )
+    assert num_sampled.item() == 1
+    assert sampled[0, 0].item() == 12
+    req_states.all_token_ids.stage_write(3, len(tokens), [12])
+    req_states.total_len.stage_write_elem(3, len(tokens) + 1)
+    req_states.apply_staged_writes()
+
+    # Only the sampled replacement spent budget. Five draft tokens still fit.
+    out = _apply(state, torch.zeros_like(logits), [12, *([11] * 6)], positions)
+    assert torch.all(out[:5] == 0)
+    assert out[5, END] == 0
+    assert torch.isneginf(out[5]).sum().item() == VOCAB_SIZE - 1
+
+
+@pytest.mark.parametrize("in_reasoning", [False, True])
+def test_v2_total_thinking_budget_preserves_masks(
+    inkling_reasoning_config, in_reasoning
+):
+    latest = START if in_reasoning else END
+    state = ThinkingBudgetState(_make_req_states([1, latest]), inkling_reasoning_config)
+    state.add_request(
+        3, SamplingParams(thinking_token_budget=0, thinking_budget_mode="total")
+    )
+    state.apply_staged_writes()
+
+    logits = torch.full((1, VOCAB_SIZE), -float("inf"), device=DEVICE)
+    logits[0, START] = 0
+    expected = logits.cpu()
+    torch.testing.assert_close(_apply(state, logits, [latest], [0]), expected)
+
+    if not in_reasoning:
+        logits[0, 12] = 0
+        expected[0, START] = -float("inf")
+        expected[0, 12] = 0
+        torch.testing.assert_close(_apply(state, logits, [latest], [0]), expected)
+
+
+class TwoThinkingBlocks(LogitsProcessor):
+    tokens = [START, *([10] * 10), END, START, *([11] * 7)]
+
+    def __init__(self, vllm_config, req_states):
+        self.preferred = torch.tensor(self.tokens, device=req_states.device)
+
+    def apply(self, logits, ctx):
+        token = self.preferred[ctx.pos.clamp(max=len(self.tokens) - 1)]
+        logits.zero_()
+        logits.scatter_(1, token[:, None], 1.0)
+        return logits
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Total mode requires CUDA")
+def test_llm_total_thinking_budget_closes_second_block(
+    vllm_runner, inkling_budget_model
+):
+    """Greedy generation spends only the remaining budget after a natural close."""
+    config = LlamaConfig.from_pretrained(inkling_budget_model)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        LlamaForCausalLM(config).save_pretrained(inkling_budget_model)
+    with vllm_runner(
+        str(inkling_budget_model),
+        dtype="float16",
+        max_model_len=64,
+        max_num_seqs=2,
+        gpu_memory_utilization=0.35,
+        enforce_eager=True,
+        reasoning_parser="inkling",
+        logits_processors=[TwoThinkingBlocks],
+    ) as model:
+        outputs = model.llm.generate(
+            [{"prompt_token_ids": [1]}, {"prompt_token_ids": [1]}],
+            [
+                SamplingParams(
+                    temperature=0,
+                    max_tokens=len(TwoThinkingBlocks.tokens),
+                    thinking_token_budget=16,
+                    thinking_budget_mode=mode,
+                )
+                for mode in ("per_block", "total")
+            ],
+            use_tqdm=False,
+        )
+    per_block, total = [output.outputs[0].token_ids for output in outputs]
+    assert list(per_block) == TwoThinkingBlocks.tokens
+    assert list(total) == [*TwoThinkingBlocks.tokens[:-1], END]

@@ -226,6 +226,27 @@ class InputProcessor:
                     "not configured. Please set --reasoning-parser "
                     "and/or --reasoning-config to use thinking_token_budget."
                 )
+            if params.thinking_budget_mode == "total":
+                reasoning_config = self.vllm_config.reasoning_config
+                if (
+                    not current_platform.is_cuda()
+                    or reasoning_config is None
+                    or reasoning_config.inkling_thinking_budget_tokens is None
+                ):
+                    raise VLLMValidationError(
+                        "thinking_budget_mode='total' requires CUDA and "
+                        "--reasoning-parser inkling with its default markers.",
+                        parameter="thinking_budget_mode",
+                    )
+                if (
+                    self.speculative_config is not None
+                    and self.speculative_config.rejection_sample_method == "synthetic"
+                ):
+                    raise VLLMValidationError(
+                        "thinking_budget_mode='total' is incompatible with "
+                        "synthetic speculative acceptance.",
+                        parameter="thinking_budget_mode",
+                    )
             if (
                 params.trace_decode_token_ids
                 and not self.model_config.enable_trace_replay

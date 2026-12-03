@@ -127,6 +127,7 @@ pub(crate) fn prepare_responses_request(
         logit_bias,
         stop_token_ids,
         thinking_token_budget,
+        thinking_budget_mode: _,
         request_id: _,
         session_id,
         priority,
